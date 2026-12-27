@@ -1,0 +1,119 @@
+import "node:process";
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { URL } from "node:url";
+import { Onvif } from "onvif";
+
+const HOST = process.env.AGENT_HOST || "0.0.0.0";
+const PORT = Number(process.env.AGENT_PORT || 8787);
+const DATA_DIR = path.resolve(process.env.AGENT_DATA_DIR || "./data");
+const CAMERA_FILE = path.join(DATA_DIR, "cameras.json");
+const HLS_DIR = path.join(DATA_DIR, "hls");
+const PROBE_TIMEOUT = Number(process.env.FFPROBE_TIMEOUT_MS || 12000);
+const jobs = new Map();
+const restartTimers = new Map();
+const restartAttempts = new Map();
+
+fs.mkdirSync(HLS_DIR, { recursive: true });
+if (!fs.existsSync(CAMERA_FILE)) fs.writeFileSync(CAMERA_FILE, "[]\n");
+
+function readCameras() {
+  try {
+    const raw = fs.readFileSync(CAMERA_FILE, "utf8").replace(/^\uFEFF/, "").trim();
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (error) {
+    const backup = `${CAMERA_FILE}.corrompido-${Date.now()}`;
+    try { fs.copyFileSync(CAMERA_FILE, backup); } catch {}
+    console.error(`Arquivo cameras.json inválido; backup salvo em ${backup}. O agente iniciou sem câmeras.`, error instanceof Error ? error.message : error);
+    fs.writeFileSync(CAMERA_FILE, "[]\n");
+    return [];
+  }
+}
+function writeCameras(cameras) {
+  const temporary = `${CAMERA_FILE}.tmp-${process.pid}`;
+  fs.writeFileSync(temporary, `${JSON.stringify(cameras, null, 2)}\n`, "utf8");
+  fs.renameSync(temporary, CAMERA_FILE);
+}
+function json(res, status, body) { res.writeHead(status, { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*", "access-control-allow-headers": "content-type", "access-control-allow-methods": "GET,POST,DELETE,OPTIONS" }); res.end(JSON.stringify(body)); }
+function safeUrl(value) { try { const u = new URL(value); if (u.password) u.password = "***"; return u.toString(); } catch { return "[invalid-url]"; } }
+function authenticatedUrl(camera) { try { const parsed = new URL(camera.url); if (camera.username) parsed.username = camera.username; if (camera.password) parsed.password = camera.password; return parsed.toString(); } catch { return camera.url; } }
+function setRtspSubtype(value, subtype) { try { const parsed = new URL(value); if (parsed.searchParams.has("subtype")) parsed.searchParams.set("subtype", String(subtype)); return parsed.toString(); } catch { return value; } }
+function profileUrl(camera, profile = "secondary") { const authenticated = authenticatedUrl(camera); return profile === "primary" ? setRtspSubtype(authenticated, 0) : setRtspSubtype(authenticated, 1); }
+function rtspCandidates(camera) { const preferred = authenticatedUrl(camera); const candidates = [preferred]; if (preferred.includes("subtype=1")) candidates.push(preferred.replace("subtype=1", "subtype=0")); else if (preferred.includes("subtype=0")) candidates.push(preferred.replace("subtype=0", "subtype=1")); return [...new Set(candidates)]; }
+function body(req) { return new Promise((resolve, reject) => { let raw = ""; req.on("data", chunk => { raw += chunk; if (raw.length > 1_000_000) req.destroy(); }); req.on("end", () => { try { resolve(raw ? JSON.parse(raw) : {}); } catch (error) { reject(error); } }); req.on("error", reject); }); }
+function run(command, args, timeoutMs) { return new Promise((resolve, reject) => { const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] }); let stdout = ""; let stderr = ""; const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("Tempo limite excedido ao testar o stream")); }, timeoutMs); child.stdout.on("data", data => { stdout += data; }); child.stderr.on("data", data => { stderr += data; }); child.on("error", error => { clearTimeout(timer); reject(error); }); child.on("close", code => { clearTimeout(timer); if (code === 0) resolve({ stdout, stderr }); else reject(new Error(stderr.trim() || `Processo encerrou com código ${code}`)); }); }); }
+async function probeRtsp(url, camera = {}) { let lastError; for (const inputUrl of rtspCandidates({ ...camera, url })) { try { const result = await run("ffprobe", ["-hide_banner", "-rtsp_transport", "tcp", "-v", "error", "-show_entries", "stream=index,codec_name,codec_type,width,height", "-of", "json", inputUrl], PROBE_TIMEOUT); const parsed = JSON.parse(result.stdout || "{}"); return { url: safeUrl(inputUrl), streams: parsed.streams || [] }; } catch (error) { lastError = error; } } throw lastError || new Error("Não foi possível abrir o RTSP"); }
+async function resolveOnvif({ url, username, password }) { const parsed = new URL(url); const onvif = new Onvif({ url, hostname: parsed.hostname, port: parsed.port ? Number(parsed.port) : 80, username, password, timeout: PROBE_TIMEOUT, preserveAddress: true }); await onvif.connect(); const info = await onvif.device.getDeviceInformation(); const media = await onvif.media.getStreamUri({ protocol: "RTSP" }); await onvif.close(); const streamUrl = media?.uri || media?.Uri; if (!streamUrl) throw new Error("A câmera ONVIF não retornou uma URL RTSP"); return { device: info, streamUrl }; }
+async function testCamera(input) { if (!input.url) throw new Error("Informe a URL RTSP ou o endpoint ONVIF"); if (input.protocol === "ONVIF") { const resolved = await resolveOnvif(input); return { protocol: "ONVIF", device: resolved.device, stream: await probeRtsp(resolved.streamUrl, input) }; } return { protocol: "RTSP", stream: await probeRtsp(input.url, input) }; }
+function cameraById(id) { return readCameras().find(camera => camera.id === id); }
+function startHls(camera, profile = "secondary") {
+  const jobKey = `${camera.id}:${profile}`;
+  if (jobs.has(jobKey)) return jobs.get(jobKey);
+  const pending = restartTimers.get(jobKey);
+  if (pending) { clearTimeout(pending); restartTimers.delete(jobKey); }
+  const dir = path.join(HLS_DIR, `${camera.id}-${profile}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const playlist = path.join(dir, "index.m3u8");
+  const args = ["-hide_banner", "-loglevel", "warning", "-rtsp_transport", "tcp", "-i", profileUrl(camera, profile), "-an", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-force_key_frames", "expr:gte(t,n_forced*2)", "-fflags", "+genpts", "-f", "hls", "-hls_time", "2", "-hls_list_size", "6", "-hls_flags", "delete_segments+independent_segments", "-hls_allow_cache", "0", playlist];
+  const process = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+  const startedAt = Date.now();
+  const job = { process, dir, playlist, watchdog: null, jobKey, stopped: false };
+  process.stderr.on("data", data => console.log(`[stream ${camera.id}] ${String(data).trim()}`));
+  process.on("close", () => {
+    if (job.watchdog) clearInterval(job.watchdog);
+    jobs.delete(jobKey);
+    if (job.stopped) return;
+    const attempt = (restartAttempts.get(jobKey) || 0) + 1;
+    restartAttempts.set(jobKey, attempt);
+    if (attempt <= 5) {
+      const delay = Math.min(5000 * attempt, 30000);
+      console.log(`[stream ${camera.id}] reconexão ${attempt}/5 em ${delay / 1000}s`);
+      restartTimers.set(jobKey, setTimeout(() => {
+        restartTimers.delete(jobKey);
+        const latest = cameraById(camera.id);
+        if (latest) startHls(latest, profile);
+      }, delay));
+    } else {
+      console.log(`[stream ${camera.id}] reconexões pausadas após 5 tentativas`);
+    }
+  });
+  job.watchdog = setInterval(() => {
+    if (!jobs.has(jobKey)) return;
+    const age = Date.now() - startedAt;
+    let stale = false;
+    if (fs.existsSync(playlist)) {
+      stale = Date.now() - fs.statSync(playlist).mtimeMs > 15000;
+    } else {
+      stale = age > 20000;
+    }
+    if (stale) {
+      console.log(`[stream ${camera.id}] playlist sem atualização; reiniciando`);
+      process.kill("SIGTERM");
+    }
+  }, 10000);
+  restartAttempts.set(jobKey, 0);
+  jobs.set(jobKey, job);
+  return job;
+}
+function stopHls(cameraId, profile) { const jobKey = `${cameraId}:${profile}`; const pending = restartTimers.get(jobKey); if (pending) { clearTimeout(pending); restartTimers.delete(jobKey); } const job = jobs.get(jobKey); if (!job) return false; job.stopped = true; if (job.watchdog) clearInterval(job.watchdog); job.process.kill("SIGTERM"); return true; }
+function serveFile(res, file, contentType) { if (!fs.existsSync(file)) return json(res, 404, { error: "Arquivo ainda não está disponível" }); res.writeHead(200, { "content-type": contentType, "cache-control": "no-cache", "access-control-allow-origin": "*" }); fs.createReadStream(file).pipe(res); }
+function servePlaylist(res, file, profile) { if (!fs.existsSync(file)) return json(res, 404, { error: "Arquivo ainda não está disponível" }); const playlist = fs.readFileSync(file, "utf8").split("\n").map(line => line.trim().endsWith(".ts") ? `${line}?profile=${profile}` : line).join("\n"); res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-cache", "access-control-allow-origin": "*" }); res.end(playlist); }
+async function handler(req, res) { if (req.method === "OPTIONS") return json(res, 204, {}); const url = new URL(req.url, `http://${req.headers.host}`); const parts = url.pathname.split("/").filter(Boolean); try {
+  if (req.method === "GET" && url.pathname === "/api/health") return json(res, 200, { ok: true, service: "videoguard-agent", version: "0.1.0", ffmpeg: true });
+  if (req.method === "GET" && url.pathname === "/api/cameras") return json(res, 200, { cameras: readCameras().map(({ password, ...camera }) => camera) });
+  if (req.method === "POST" && url.pathname === "/api/cameras/test") return json(res, 200, await testCamera(await body(req)));
+  if (req.method === "POST" && url.pathname === "/api/cameras") { const input = await body(req); const camera = { id: input.id || randomUUID(), name: input.name, protocol: input.protocol || "RTSP", url: input.url, onvifUrl: input.onvifUrl, username: input.username, password: input.password, createdAt: new Date().toISOString() }; if (!camera.name || !camera.url) return json(res, 400, { error: "name e url são obrigatórios" }); const cameras = readCameras().filter(item => item.id !== camera.id); cameras.push(camera); writeCameras(cameras); return json(res, 201, { camera: { ...camera, password: undefined } }); }
+  if (req.method === "POST" && parts[0] === "api" && parts[1] === "streams" && parts[3] === "test") { const camera = cameraById(parts[2]); if (!camera) return json(res, 404, { error: "Câmera não encontrada" }); return json(res, 200, await testCamera(camera)); }
+  if (req.method === "DELETE" && parts[0] === "api" && parts[1] === "streams" && parts.length === 3) { const profile = url.searchParams.get("profile") === "primary" ? "primary" : "secondary"; return json(res, 200, { stopped: stopHls(parts[2], profile), profile }); }
+  if (req.method === "GET" && parts[0] === "api" && parts[1] === "streams" && parts.length === 4) { const camera = cameraById(parts[2]); if (!camera) return json(res, 404, { error: "Câmera não encontrada" }); const profile = url.searchParams.get("profile") === "primary" ? "primary" : "secondary"; const job = startHls(camera, profile); const file = parts[3]; const filePath = file === "index.m3u8" ? job.playlist : path.join(job.dir, file); return file === "index.m3u8" ? servePlaylist(res, filePath, profile) : serveFile(res, filePath, "video/mp2t"); }
+  if (req.method === "GET" && parts[0] === "hls" && parts.length === 3) return serveFile(res, path.join(HLS_DIR, parts[1], parts[2]), parts[2].endsWith(".m3u8") ? "application/vnd.apple.mpegurl" : "video/mp2t");
+  return json(res, 404, { error: "Rota não encontrada" });
+ } catch (error) { console.error(error); return json(res, 502, { error: error instanceof Error ? error.message : "Falha no agente" }); } }
+
+http.createServer(handler).listen(PORT, HOST, () => console.log(`VideoGuard Agent ouvindo em http://${HOST}:${PORT}`));
+process.on("SIGINT", () => { for (const job of jobs.values()) job.process.kill("SIGTERM"); process.exit(0); });

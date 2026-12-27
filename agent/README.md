@@ -1,0 +1,65 @@
+# VideoGuard Agent
+
+Agente local para conectar o VideoGuard às câmeras na rede privada. Ele testa RTSP com `ffprobe`, descobre a URL RTSP de dispositivos ONVIF e converte o vídeo para HLS com FFmpeg para reprodução em navegador.
+
+## Requisitos
+
+- Node.js 18 ou superior
+- FFmpeg instalado e disponível no `PATH` (`ffmpeg` e `ffprobe`)
+- A máquina do agente na mesma rede das câmeras
+
+No Ubuntu/Debian:
+
+```bash
+sudo apt update && sudo apt install -y ffmpeg
+```
+
+No Windows, instale o FFmpeg e adicione a pasta `bin` ao `PATH`.
+
+## Instalação
+
+```bash
+cd agent
+npm install
+npm start
+```
+
+O agente escuta por padrão em `http://127.0.0.1:8787`. Para aceitar conexões de outros computadores da rede, use `AGENT_HOST=0.0.0.0`.
+
+## Testar o agente
+
+```bash
+curl http://127.0.0.1:8787/api/health
+```
+
+Teste RTSP:
+
+```bash
+curl -X POST http://127.0.0.1:8787/api/cameras/test \
+  -H 'content-type: application/json' \
+  -d '{"protocol":"RTSP","url":"rtsp://admin:SENHA@192.168.1.50:554/cam/realmonitor?channel=1&subtype=1"}'
+```
+
+Teste ONVIF. O campo `url` deve apontar para o serviço ONVIF, geralmente algo como `http://192.168.1.50:80/onvif/device_service`:
+
+```bash
+curl -X POST http://127.0.0.1:8787/api/cameras/test \
+  -H 'content-type: application/json' \
+  -d '{"protocol":"ONVIF","url":"http://192.168.1.50:80/onvif/device_service","username":"admin","password":"SENHA"}'
+```
+
+Cadastre uma câmera no agente:
+
+```bash
+curl -X POST http://127.0.0.1:8787/api/cameras \
+  -H 'content-type: application/json' \
+  -d '{"id":"entrada-1","name":"Entrada principal","protocol":"RTSP","url":"rtsp://admin:SENHA@192.168.1.50:554/cam/realmonitor?channel=1&subtype=1"}'
+```
+
+Depois, abra a playlist no navegador ou em um player compatível:
+
+```text
+http://127.0.0.1:8787/api/streams/entrada-1/index.m3u8
+```
+
+O agente mantém as credenciais apenas no arquivo local `data/cameras.json`. Não publique esse arquivo nem o exponha na internet. Para uma instalação de produção, use HTTPS ou mantenha o acesso restrito à rede local/VPN.

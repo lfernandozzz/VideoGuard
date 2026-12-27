@@ -26,6 +26,12 @@ npm start
 
 O agente escuta por padrão em `http://127.0.0.1:8787`. Para aceitar conexões de outros computadores da rede, use `AGENT_HOST=0.0.0.0`.
 
+## Desempenho de vídeo
+
+Por padrão, `AGENT_VIDEO_MODE=auto`: o agente detecta o codec e envia H.264 por HLS sem recodificar, reduzindo bastante o uso de CPU. Para codecs diferentes de H.264 ou se a detecção falhar, ele usa uma conversão de compatibilidade; no perfil secundário, essa conversão limita a saída a até 640×360, 10 FPS e 512 kbps. O perfil principal mantém a resolução original quando precisa ser convertido.
+
+Para forçar um modo, defina `AGENT_VIDEO_MODE=copy` (sem recodificação; recomendado apenas para codecs compatíveis) ou `AGENT_VIDEO_MODE=transcode` (modo anterior, maior uso de CPU). Reinicie o agente depois de alterar a variável. Para mosaicos grandes, configure também o substream do NVR em H.264, baixa resolução e baixo bitrate.
+
 ## Testar o agente
 
 ```bash

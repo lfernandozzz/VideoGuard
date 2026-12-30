@@ -81,14 +81,26 @@ function HlsVideo({ camera, startDelay = 0, profile = "secondary" }: { camera: C
     const markOnline = () => { void video.play().catch(() => undefined); setConnectionState("online"); };
     const createHls = () => {
       if (hls) hls.destroy();
-      hls = new Hls({ lowLatencyMode: true, maxBufferLength: 4, backBufferLength: 0, liveSyncDurationCount: 1, liveMaxLatencyDurationCount: 3, manifestLoadingMaxRetry: 8, fragLoadingMaxRetry: 8, manifestLoadingRetryDelay: 1000, fragLoadingRetryDelay: 1000 });
+      lastProgressAt = Date.now();
+      lastCurrentTime = video.currentTime;
+      hls = new Hls({ lowLatencyMode: true, maxBufferLength: 10, backBufferLength: 0, liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 6, manifestLoadingMaxRetry: 8, fragLoadingMaxRetry: 8, manifestLoadingRetryDelay: 1000, fragLoadingRetryDelay: 1000 });
       hls.loadSource(agentUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, markOnline);
       hls.on(Hls.Events.FRAG_BUFFERED, () => { lastProgressAt = Date.now(); markOnline(); });
       hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && data.fatal) hls?.recoverMediaError();
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR || data.fatal) recover();
+        if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          hls?.recoverMediaError();
+          lastProgressAt = Date.now();
+          return;
+        }
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          hls?.startLoad();
+          lastProgressAt = Date.now();
+          return;
+        }
+        recover();
       });
     };
     const recover = () => {
@@ -115,7 +127,7 @@ function HlsVideo({ camera, startDelay = 0, profile = "secondary" }: { camera: C
     }, startDelay);
     const stallTimer = window.setInterval(() => {
       if (video.readyState >= 2 && video.currentTime !== lastCurrentTime) { lastCurrentTime = video.currentTime; lastProgressAt = Date.now(); }
-      if (Date.now() - lastProgressAt > 7000) recover();
+      if (Date.now() - lastProgressAt > 20000) recover();
     }, 2500);
     return () => { window.clearTimeout(timer); window.clearInterval(stallTimer); if (recoveryTimer !== null) window.clearTimeout(recoveryTimer); hls?.destroy(); video.removeEventListener("canplay", markOnline); video.removeEventListener("playing", markOnline); video.removeEventListener("error", markReconnecting); video.removeAttribute("src"); video.load(); };
   }, [agentUrl, camera.nvrId]);

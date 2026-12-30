@@ -21,6 +21,8 @@ const jobs = new Map();
 const startingJobs = new Map();
 const restartTimers = new Map();
 const restartAttempts = new Map();
+const timestampTranscodeJobs = new Set();
+const timestampWarningCounts = new Map();
 let transcoderPromise;
 let decoderPromise;
 
@@ -94,6 +96,7 @@ async function testCamera(input) { if (!input.url) throw new Error("Informe a UR
 function cameraById(id) { return readCameras().find(camera => camera.id === id); }
 async function chooseVideoMode(camera, profile) {
   if (VIDEO_MODE === "copy" || VIDEO_MODE === "transcode") return VIDEO_MODE;
+  if (timestampTranscodeJobs.has(`${camera.id}:${profile}`)) return "transcode";
   try {
     const result = await run("ffprobe", ["-hide_banner", "-rtsp_transport", "tcp", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "default=nw=1:nk=1", profileUrl(camera, profile)], PROBE_TIMEOUT);
     const codec = result.stdout.trim().toLowerCase();
@@ -132,7 +135,20 @@ async function startHls(camera, profile = "secondary") {
     const process = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
   const startedAt = Date.now();
   const job = { process, dir, playlist, watchdog: null, jobKey, stopped: false };
-    process.stderr.on("data", data => console.log(`[stream ${camera.id}] ${String(data).trim()}`));
+    process.stderr.on("data", data => {
+      const message = String(data);
+      console.log(`[stream ${camera.id}] ${message.trim()}`);
+      if (VIDEO_MODE !== "auto" || mode !== "copy" || timestampTranscodeJobs.has(jobKey)) return;
+      const warningCount = (message.match(/Non-monotonic DTS/g) || []).length;
+      if (!warningCount) return;
+      const totalWarnings = (timestampWarningCounts.get(jobKey) || 0) + warningCount;
+      timestampWarningCounts.set(jobKey, totalWarnings);
+      if (totalWarnings >= 3) {
+        timestampTranscodeJobs.add(jobKey);
+        console.warn(`[stream ${camera.id}] timestamps RTSP fora de ordem; alternando de copy para transcodificação para estabilizar o HLS`);
+        process.kill("SIGTERM");
+      }
+    });
   process.on("close", () => {
     if (job.watchdog) clearInterval(job.watchdog);
     jobs.delete(jobKey);

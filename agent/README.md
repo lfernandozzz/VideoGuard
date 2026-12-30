@@ -28,9 +28,11 @@ O agente escuta por padrão em `http://127.0.0.1:8787`. Para aceitar conexões d
 
 ## Desempenho de vídeo
 
-Por padrão, `AGENT_VIDEO_MODE=auto`: o agente detecta o codec e envia H.264 por HLS sem recodificar, reduzindo bastante o uso de CPU. Para codecs diferentes de H.264 ou se a detecção falhar, ele usa uma conversão de compatibilidade; no perfil secundário, essa conversão limita a saída a até 640×360, 10 FPS e 512 kbps. O perfil principal mantém a resolução original quando precisa ser convertido.
+Por padrão, `AGENT_VIDEO_MODE=auto`: o agente detecta o codec e envia H.264 por HLS sem recodificar. Para HEVC/H.265 e outros codecs, ele converte para H.264; primeiro testa o codificador AMD AMF `h264_amf` e o usa se estiver disponível e inicializar corretamente. Caso contrário, recorre automaticamente a `libx264` por software. A detecção e o teste são feitos uma vez por execução do agente.
 
-Para forçar um modo, defina `AGENT_VIDEO_MODE=copy` (sem recodificação; recomendado apenas para codecs compatíveis) ou `AGENT_VIDEO_MODE=transcode` (modo anterior, maior uso de CPU). Reinicie o agente depois de alterar a variável. Para mosaicos grandes, configure também o substream do NVR em H.264, baixa resolução e baixo bitrate.
+O seletor do codificador é `AGENT_VIDEO_ENCODER=auto` (padrão), `amf` (tenta AMD AMF, com fallback para software) ou `software` (força `libx264`). Em Windows, instale uma versão do FFmpeg que inclua `h264_amf`, mantenha os drivers AMD atualizados e confirme com `ffmpeg -hide_banner -encoders | findstr h264_amf`. O teste de inicialização pode confirmar que o FFmpeg consegue abrir o encoder, mas o funcionamento e o ganho de desempenho precisam ser verificados no próprio PC com a RX 5700.
+
+No perfil secundário, a conversão limita a saída a até 640×360, 10 FPS e 512 kbps; o perfil principal mantém a resolução original. Para forçar o modo de vídeo, defina `AGENT_VIDEO_MODE=copy` (sem recodificação; somente para codecs compatíveis) ou `AGENT_VIDEO_MODE=transcode` (converte mesmo H.264). Para câmeras HEVC, mantenha `AGENT_VIDEO_MODE=auto`; não use `copy`, pois HLS pode não reproduzir corretamente esses streams. Reinicie o agente depois de alterar variáveis.
 
 ## Testar o agente
 

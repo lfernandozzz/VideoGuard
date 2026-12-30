@@ -14,10 +14,12 @@ const CAMERA_FILE = path.join(DATA_DIR, "cameras.json");
 const HLS_DIR = path.join(DATA_DIR, "hls");
 const PROBE_TIMEOUT = Number(process.env.FFPROBE_TIMEOUT_MS || 12000);
 const VIDEO_MODE = ["auto", "copy", "transcode"].includes(process.env.AGENT_VIDEO_MODE || "auto") ? (process.env.AGENT_VIDEO_MODE || "auto") : "auto";
+const VIDEO_ENCODER = ["auto", "amf", "software"].includes(process.env.AGENT_VIDEO_ENCODER || "auto") ? (process.env.AGENT_VIDEO_ENCODER || "auto") : "auto";
 const jobs = new Map();
 const startingJobs = new Map();
 const restartTimers = new Map();
 const restartAttempts = new Map();
+let transcoderPromise;
 
 fs.mkdirSync(HLS_DIR, { recursive: true });
 if (!fs.existsSync(CAMERA_FILE)) fs.writeFileSync(CAMERA_FILE, "[]\n");
@@ -49,6 +51,21 @@ function profileUrl(camera, profile = "secondary") { const authenticated = authe
 function rtspCandidates(camera) { const preferred = authenticatedUrl(camera); const candidates = [preferred]; if (preferred.includes("subtype=1")) candidates.push(preferred.replace("subtype=1", "subtype=0")); else if (preferred.includes("subtype=0")) candidates.push(preferred.replace("subtype=0", "subtype=1")); return [...new Set(candidates)]; }
 function body(req) { return new Promise((resolve, reject) => { let raw = ""; req.on("data", chunk => { raw += chunk; if (raw.length > 1_000_000) req.destroy(); }); req.on("end", () => { try { resolve(raw ? JSON.parse(raw) : {}); } catch (error) { reject(error); } }); req.on("error", reject); }); }
 function run(command, args, timeoutMs) { return new Promise((resolve, reject) => { const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] }); let stdout = ""; let stderr = ""; const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("Tempo limite excedido ao testar o stream")); }, timeoutMs); child.stdout.on("data", data => { stdout += data; }); child.stderr.on("data", data => { stderr += data; }); child.on("error", error => { clearTimeout(timer); reject(error); }); child.on("close", code => { clearTimeout(timer); if (code === 0) resolve({ stdout, stderr }); else reject(new Error(stderr.trim() || `Processo encerrou com código ${code}`)); }); }); }
+function getTranscoder() {
+  if (!transcoderPromise) transcoderPromise = (async () => {
+    if (VIDEO_ENCODER === "software") return "libx264";
+    try {
+      const nullOutput = process.platform === "win32" ? "NUL" : "/dev/null";
+      await run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=128x72:r=5", "-frames:v", "1", "-c:v", "h264_amf", "-usage", "transcoding", "-quality", "speed", "-rc", "cbr", "-f", "null", nullOutput], 20000);
+      console.log("Transcodificador AMD AMF ativo (h264_amf).");
+      return "h264_amf";
+    } catch (error) {
+      console.warn(`AMD AMF indisponível (${error instanceof Error ? error.message : "falha no teste"}); usando libx264 pela CPU.`);
+      return "libx264";
+    }
+  })();
+  return transcoderPromise;
+}
 async function probeRtsp(url, camera = {}) { let lastError; for (const inputUrl of rtspCandidates({ ...camera, url })) { try { const result = await run("ffprobe", ["-hide_banner", "-rtsp_transport", "tcp", "-v", "error", "-show_entries", "stream=index,codec_name,codec_type,width,height", "-of", "json", inputUrl], PROBE_TIMEOUT); const parsed = JSON.parse(result.stdout || "{}"); return { url: safeUrl(inputUrl), streams: parsed.streams || [] }; } catch (error) { lastError = error; } } throw lastError || new Error("Não foi possível abrir o RTSP"); }
 async function resolveOnvif({ url, username, password }) { const parsed = new URL(url); const onvif = new Onvif({ url, hostname: parsed.hostname, port: parsed.port ? Number(parsed.port) : 80, username, password, timeout: PROBE_TIMEOUT, preserveAddress: true }); await onvif.connect(); const info = await onvif.device.getDeviceInformation(); const media = await onvif.media.getStreamUri({ protocol: "RTSP" }); await onvif.close(); const streamUrl = media?.uri || media?.Uri; if (!streamUrl) throw new Error("A câmera ONVIF não retornou uma URL RTSP"); return { device: info, streamUrl }; }
 async function testCamera(input) { if (!input.url) throw new Error("Informe a URL RTSP ou o endpoint ONVIF"); if (input.protocol === "ONVIF") { const resolved = await resolveOnvif(input); return { protocol: "ONVIF", device: resolved.device, stream: await probeRtsp(resolved.streamUrl, input) }; } return { protocol: "RTSP", stream: await probeRtsp(input.url, input) }; }
@@ -74,13 +91,17 @@ async function startHls(camera, profile = "secondary") {
   if (pending) { clearTimeout(pending); restartTimers.delete(jobKey); }
   const starting = (async () => {
     const mode = await chooseVideoMode(camera, profile);
+    const encoder = mode === "copy" ? null : await getTranscoder();
+    if (encoder) console.log(`[stream ${camera.id}] encoder=${encoder}`);
     const dir = path.join(HLS_DIR, `${camera.id}-${profile}`);
     fs.mkdirSync(dir, { recursive: true });
     const playlist = path.join(dir, "index.m3u8");
     const inputArgs = ["-hide_banner", "-loglevel", "warning", "-rtsp_transport", "tcp", "-i", profileUrl(camera, profile), "-an"];
     const copyArgs = ["-c:v", "copy", "-fflags", "+genpts", "-f", "hls", "-hls_time", "2", "-hls_list_size", "6", "-hls_flags", "delete_segments", "-hls_allow_cache", "0", playlist];
     const secondaryEncodeArgs = profile === "secondary" ? ["-vf", "scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=10", "-b:v", "512k", "-maxrate", "512k", "-bufsize", "1024k", "-g", "20", "-keyint_min", "20"] : ["-g", "50", "-keyint_min", "50"];
-    const transcodeArgs = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", ...secondaryEncodeArgs, "-sc_threshold", "0", "-force_key_frames", "expr:gte(t,n_forced*2)", "-fflags", "+genpts", "-f", "hls", "-hls_time", "2", "-hls_list_size", "6", "-hls_flags", "delete_segments+independent_segments", "-hls_allow_cache", "0", playlist];
+    const encoderArgs = encoder === "h264_amf" ? ["-c:v", "h264_amf", "-usage", "transcoding", "-quality", "speed", "-rc", "cbr", "-pix_fmt", "yuv420p"] : ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"];
+    const softwareOnlyArgs = encoder === "libx264" ? ["-sc_threshold", "0"] : [];
+    const transcodeArgs = [...encoderArgs, ...secondaryEncodeArgs, ...softwareOnlyArgs, "-force_key_frames", "expr:gte(t,n_forced*2)", "-fflags", "+genpts", "-f", "hls", "-hls_time", "2", "-hls_list_size", "6", "-hls_flags", "delete_segments+independent_segments", "-hls_allow_cache", "0", playlist];
     const args = [...inputArgs, ...(mode === "copy" ? copyArgs : transcodeArgs)];
     const process = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
   const startedAt = Date.now();

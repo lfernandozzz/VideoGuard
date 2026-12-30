@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { trpc } from "@/lib/trpc";
 import AgentStatus from "@/components/AgentStatus";
 import Hls from "hls.js";
+import { agentFetch, getAgentBaseUrl, getAgentToken } from "@/lib/agent";
 import {
   Activity,
   AlertTriangle,
@@ -68,7 +69,7 @@ function StatusPill({ online }: { online: boolean }) {
 function HlsVideo({ camera, startDelay = 0, profile = "secondary" }: { camera: CameraItem; startDelay?: number; profile?: "primary" | "secondary" }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [connectionState, setConnectionState] = useState<"connecting" | "online" | "reconnecting">("connecting");
-  const agentUrl = `http://127.0.0.1:8787/api/streams/videoguard-camera-${camera.id}/index.m3u8?profile=${profile}`;
+  const agentUrl = `${getAgentBaseUrl()}/api/streams/videoguard-camera-${camera.id}/index.m3u8?profile=${profile}`;
 
   useEffect(() => {
     const video = videoRef.current;
@@ -83,7 +84,7 @@ function HlsVideo({ camera, startDelay = 0, profile = "secondary" }: { camera: C
       if (hls) hls.destroy();
       lastProgressAt = Date.now();
       lastCurrentTime = video.currentTime;
-      hls = new Hls({ lowLatencyMode: true, maxBufferLength: 10, backBufferLength: 0, liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 6, manifestLoadingMaxRetry: 8, fragLoadingMaxRetry: 8, manifestLoadingRetryDelay: 1000, fragLoadingRetryDelay: 1000 });
+      hls = new Hls({ lowLatencyMode: true, maxBufferLength: 10, backBufferLength: 0, liveSyncDurationCount: 3, liveMaxLatencyDurationCount: 6, manifestLoadingMaxRetry: 8, fragLoadingMaxRetry: 8, manifestLoadingRetryDelay: 1000, fragLoadingRetryDelay: 1000, xhrSetup: (xhr) => { const token = getAgentToken(); if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`); } });
       hls.loadSource(agentUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, markOnline);
@@ -119,7 +120,7 @@ function HlsVideo({ camera, startDelay = 0, profile = "secondary" }: { camera: C
     const timer = window.setTimeout(() => {
       started = true;
       lastProgressAt = Date.now();
-      if (video.canPlayType("application/vnd.apple.mpegurl")) {
+      if (video.canPlayType("application/vnd.apple.mpegurl") && !getAgentToken()) {
         video.src = agentUrl;
       } else if (Hls.isSupported()) {
         createHls();
@@ -146,7 +147,6 @@ function CameraPreview({ camera, compact = false, startDelay = 0 }: { camera: Ca
       if (nextIsPrimary === profileRef.current) return;
       profileRef.current = nextIsPrimary;
       setIsPrimary(nextIsPrimary);
-      if (camera.nvrId) void fetch(`http://127.0.0.1:8787/api/streams/videoguard-camera-${camera.id}?profile=${nextIsPrimary ? "secondary" : "primary"}`, { method: "DELETE" }).catch(() => undefined);
     };
     document.addEventListener("fullscreenchange", syncProfile);
     return () => document.removeEventListener("fullscreenchange", syncProfile);
@@ -331,7 +331,7 @@ function NvrsPage() {
     if (nvrCameras.length === 0) { setAgentNotice("Nenhum canal encontrado para este NVR."); return; }
     try {
       await Promise.all(nvrCameras.map(async (camera) => {
-        const response = await fetch("http://127.0.0.1:8787/api/cameras", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: `videoguard-camera-${camera.id}`, name: camera.name, protocol: "RTSP", url: camera.stream, username: nvr.username, password }) });
+        const response = await agentFetch("/api/cameras", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: `videoguard-camera-${camera.id}`, name: camera.name, protocol: "RTSP", url: camera.stream, username: nvr.username, password }) });
         if (!response.ok) throw new Error(`Falha no canal ${camera.channel}`);
       }));
       setAgentNotice(`${nvrCameras.length} canais preparados no agente. Abra Canais para iniciar o vídeo.`);

@@ -3,7 +3,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { URL } from "node:url";
 import { Onvif } from "onvif";
 
@@ -19,6 +19,8 @@ const VIDEO_ENCODER = ["auto", "amf", "software"].includes(process.env.AGENT_VID
 const VIDEO_DECODER = ["auto", "d3d11va", "software"].includes(process.env.AGENT_VIDEO_DECODER || "auto") ? (process.env.AGENT_VIDEO_DECODER || "auto") : "auto";
 const STARTUP_CONCURRENCY = Math.max(1, Math.min(16, Math.floor(Number(process.env.AGENT_START_CONCURRENCY) || 8)));
 const FIRST_SEGMENT_TIMEOUT = Math.max(5000, Number(process.env.AGENT_FIRST_SEGMENT_TIMEOUT_MS) || 30000);
+const AGENT_TOKEN = process.env.AGENT_TOKEN || "";
+const AGENT_TOKEN_BUFFER = Buffer.from(AGENT_TOKEN);
 const jobs = new Map();
 const startingJobs = new Map();
 const codecCache = new Map();
@@ -53,7 +55,20 @@ function writeCameras(cameras) {
   fs.writeFileSync(temporary, `${JSON.stringify(cameras, null, 2)}\n`, "utf8");
   fs.renameSync(temporary, CAMERA_FILE);
 }
-function json(res, status, body) { res.writeHead(status, { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*", "access-control-allow-headers": "content-type", "access-control-allow-methods": "GET,POST,DELETE,OPTIONS" }); res.end(JSON.stringify(body)); }
+function json(res, status, body) { res.writeHead(status, { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*", "access-control-allow-headers": "content-type,authorization", "access-control-allow-methods": "GET,POST,DELETE,OPTIONS", "access-control-allow-private-network": "true" }); res.end(JSON.stringify(body)); }
+function isPrivateClientAddress(address = "") {
+  const ip = address.toLowerCase().replace(/^::ffff:/, "").split("%")[0];
+  if (ip === "::1" || ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("fe80:")) return true;
+  const octets = ip.split(".").map(Number);
+  if (octets.length !== 4 || octets.some(value => !Number.isInteger(value) || value < 0 || value > 255)) return false;
+  return octets[0] === 10 || octets[0] === 127 || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) || (octets[0] === 192 && octets[1] === 168) || (octets[0] === 169 && octets[1] === 254);
+}
+function hasValidAgentToken(req) {
+  const value = req.headers.authorization;
+  if (!AGENT_TOKEN_BUFFER.length || typeof value !== "string" || !value.startsWith("Bearer ")) return false;
+  const supplied = Buffer.from(value.slice(7));
+  return supplied.length === AGENT_TOKEN_BUFFER.length && timingSafeEqual(supplied, AGENT_TOKEN_BUFFER);
+}
 function safeUrl(value) { try { const u = new URL(value); if (u.password) u.password = "***"; return u.toString(); } catch { return "[invalid-url]"; } }
 function redactRtspCredentials(value) { return String(value).replace(/(rtsps?:\/\/)[^\s/@]+@/gi, "$1[credentials-redacted]@"); }
 function authenticatedUrl(camera) { try { const parsed = new URL(camera.url); if (camera.username) parsed.username = camera.username; if (camera.password) parsed.password = camera.password; return parsed.toString(); } catch { return camera.url; } }
@@ -212,7 +227,7 @@ async function startHls(camera, profile = "secondary") {
     const args = [...inputArgs, ...(mode === "copy" ? copyArgs : transcodeArgs)];
     const process = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
   const startedAt = Date.now();
-  const job = { process, dir, playlist, watchdog: null, jobKey, stopped: false, firstSegmentAt: null, restartReason: null };
+  const job = { process, dir, playlist, watchdog: null, jobKey, stopped: false, firstSegmentAt: null, lastAccessAt: Date.now(), restartReason: null };
     process.stderr.on("data", data => {
       const message = String(data);
       console.log(`[stream ${camera.id}] ${redactRtspCredentials(message.trim())}`);
@@ -269,9 +284,27 @@ async function startHls(camera, profile = "secondary") {
   try { return await starting; } finally { startingJobs.delete(jobKey); }
 }
 function stopHls(cameraId, profile) { const jobKey = `${cameraId}:${profile}`; const pending = restartTimers.get(jobKey); if (pending) { clearTimeout(pending); restartTimers.delete(jobKey); } const job = jobs.get(jobKey); if (!job) return false; job.stopped = true; if (job.watchdog) clearInterval(job.watchdog); job.process.kill("SIGTERM"); return true; }
+const idleStreamCleanup = setInterval(() => {
+  const now = Date.now();
+  for (const job of jobs.values()) {
+    if (job.stopped || !job.firstSegmentAt || now - job.lastAccessAt < 30000) continue;
+    job.stopped = true;
+    if (job.watchdog) clearInterval(job.watchdog);
+    console.log(`[stream ${job.jobKey}] encerrado após 30 s sem requisições de consumidores`);
+    job.process.kill("SIGTERM");
+  }
+}, 5000);
+idleStreamCleanup.unref();
 function serveFile(res, file, contentType) { if (!fs.existsSync(file)) return json(res, 404, { error: "Arquivo ainda não está disponível" }); res.writeHead(200, { "content-type": contentType, "cache-control": "no-cache", "access-control-allow-origin": "*" }); fs.createReadStream(file).pipe(res); }
 function servePlaylist(res, file, profile) { if (!fs.existsSync(file)) return json(res, 404, { error: "Arquivo ainda não está disponível" }); const playlist = fs.readFileSync(file, "utf8").split("\n").map(line => line.trim().endsWith(".ts") ? `${line}?profile=${profile}` : line).join("\n"); res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-cache", "access-control-allow-origin": "*" }); res.end(playlist); }
-async function handler(req, res) { if (req.method === "OPTIONS") return json(res, 204, {}); const url = new URL(req.url, `http://${req.headers.host}`); const parts = url.pathname.split("/").filter(Boolean); try {
+async function handler(req, res) {
+  if (!isPrivateClientAddress(req.socket.remoteAddress)) return json(res, 403, { error: "Acesso permitido somente pela rede local" });
+  if (req.method === "OPTIONS") return json(res, 204, {});
+  if (AGENT_TOKEN_BUFFER.length < 32) return json(res, 503, { error: "Agente sem token seguro configurado; configure AGENT_TOKEN com pelo menos 32 caracteres" });
+  if (!hasValidAgentToken(req)) return json(res, 401, { error: "Token do agente inválido ou ausente" });
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const parts = url.pathname.split("/").filter(Boolean);
+  try {
   if (req.method === "GET" && url.pathname === "/api/health") return json(res, 200, { ok: true, service: "videoguard-agent", version: "0.1.0", ffmpeg: true });
   if (req.method === "GET" && url.pathname === "/api/cameras") return json(res, 200, { cameras: readCameras().map(({ password, ...camera }) => camera) });
   if (req.method === "POST" && url.pathname === "/api/cameras/test") return json(res, 200, await testCamera(await body(req)));
@@ -290,6 +323,8 @@ async function handler(req, res) { if (req.method === "OPTIONS") return json(res
       }
       return json(res, 503, { error: "Stream iniciando; tente novamente em instantes" });
     }
+    if (job.stopped) return json(res, 503, { error: "Stream encerrando; tente novamente em instantes" });
+    job.lastAccessAt = Date.now();
     if (!job.firstSegmentAt) return json(res, 503, { error: "Aguardando o primeiro segmento do stream" });
     const file = parts[3];
     const filePath = file === "index.m3u8" ? job.playlist : path.join(job.dir, file);

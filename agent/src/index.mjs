@@ -58,7 +58,7 @@ function getTranscoder() {
     if (VIDEO_ENCODER === "software") return "libx264";
     try {
       const nullOutput = process.platform === "win32" ? "NUL" : "/dev/null";
-      await run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=128x72:r=5", "-frames:v", "1", "-c:v", "h264_amf", "-usage", "transcoding", "-quality", "speed", "-rc", "cbr", "-f", "null", nullOutput], 20000);
+      await run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=128x128:r=5", "-frames:v", "1", "-c:v", "h264_amf", "-usage", "transcoding", "-quality", "speed", "-rc", "cbr", "-b:v", "512k", "-f", "null", nullOutput], 20000);
       console.log("Transcodificador AMD AMF ativo (h264_amf).");
       return "h264_amf";
     } catch (error) {

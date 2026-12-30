@@ -50,6 +50,7 @@ function writeCameras(cameras) {
 }
 function json(res, status, body) { res.writeHead(status, { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*", "access-control-allow-headers": "content-type", "access-control-allow-methods": "GET,POST,DELETE,OPTIONS" }); res.end(JSON.stringify(body)); }
 function safeUrl(value) { try { const u = new URL(value); if (u.password) u.password = "***"; return u.toString(); } catch { return "[invalid-url]"; } }
+function redactRtspCredentials(value) { return String(value).replace(/(rtsps?:\/\/)[^\s/@]+@/gi, "$1[credentials-redacted]@"); }
 function authenticatedUrl(camera) { try { const parsed = new URL(camera.url); if (camera.username) parsed.username = camera.username; if (camera.password) parsed.password = camera.password; return parsed.toString(); } catch { return camera.url; } }
 function setRtspSubtype(value, subtype) { try { const parsed = new URL(value); if (parsed.searchParams.has("subtype")) parsed.searchParams.set("subtype", String(subtype)); return parsed.toString(); } catch { return value; } }
 function profileUrl(camera, profile = "secondary") { const authenticated = authenticatedUrl(camera); return profile === "primary" ? setRtspSubtype(authenticated, 0) : setRtspSubtype(authenticated, 1); }
@@ -137,7 +138,7 @@ async function startHls(camera, profile = "secondary") {
   const job = { process, dir, playlist, watchdog: null, jobKey, stopped: false };
     process.stderr.on("data", data => {
       const message = String(data);
-      console.log(`[stream ${camera.id}] ${message.trim()}`);
+      console.log(`[stream ${camera.id}] ${redactRtspCredentials(message.trim())}`);
       if (VIDEO_MODE !== "auto" || mode !== "copy" || timestampTranscodeJobs.has(jobKey)) return;
       const warningCount = (message.match(/Non-monotonic DTS/g) || []).length;
       if (!warningCount) return;
@@ -155,17 +156,13 @@ async function startHls(camera, profile = "secondary") {
     if (job.stopped) return;
     const attempt = (restartAttempts.get(jobKey) || 0) + 1;
     restartAttempts.set(jobKey, attempt);
-    if (attempt <= 5) {
-      const delay = Math.min(5000 * attempt, 30000);
-      console.log(`[stream ${camera.id}] reconexão ${attempt}/5 em ${delay / 1000}s`);
-      restartTimers.set(jobKey, setTimeout(() => {
-        restartTimers.delete(jobKey);
-        const latest = cameraById(camera.id);
-          if (latest) void startHls(latest, profile).catch(error => console.error(`[stream ${camera.id}] falha ao reiniciar:`, error));
-      }, delay));
-    } else {
-      console.log(`[stream ${camera.id}] reconexões pausadas após 5 tentativas`);
-    }
+    const delay = Math.min(5000 * attempt, 30000) + Math.floor(Math.random() * 3000);
+    console.log(`[stream ${camera.id}] reconexão ${attempt} em até ${Math.ceil(delay / 1000)}s`);
+    restartTimers.set(jobKey, setTimeout(() => {
+      restartTimers.delete(jobKey);
+      const latest = cameraById(camera.id);
+      if (latest) void startHls(latest, profile).catch(error => console.error(`[stream ${camera.id}] falha ao reiniciar:`, redactRtspCredentials(error instanceof Error ? error.stack || error.message : error)));
+    }, delay));
   });
   job.watchdog = setInterval(() => {
     if (!jobs.has(jobKey)) return;
@@ -201,7 +198,7 @@ async function handler(req, res) { if (req.method === "OPTIONS") return json(res
   if (req.method === "GET" && parts[0] === "api" && parts[1] === "streams" && parts.length === 4) { const camera = cameraById(parts[2]); if (!camera) return json(res, 404, { error: "Câmera não encontrada" }); const profile = url.searchParams.get("profile") === "primary" ? "primary" : "secondary"; const job = await startHls(camera, profile); const file = parts[3]; const filePath = file === "index.m3u8" ? job.playlist : path.join(job.dir, file); return file === "index.m3u8" ? servePlaylist(res, filePath, profile) : serveFile(res, filePath, "video/mp2t"); }
   if (req.method === "GET" && parts[0] === "hls" && parts.length === 3) return serveFile(res, path.join(HLS_DIR, parts[1], parts[2]), parts[2].endsWith(".m3u8") ? "application/vnd.apple.mpegurl" : "video/mp2t");
   return json(res, 404, { error: "Rota não encontrada" });
- } catch (error) { console.error(error); return json(res, 502, { error: error instanceof Error ? error.message : "Falha no agente" }); } }
+ } catch (error) { const message = error instanceof Error ? error.message : "Falha no agente"; console.error(redactRtspCredentials(error instanceof Error ? error.stack || message : message)); return json(res, 502, { error: redactRtspCredentials(message) }); } }
 
 http.createServer(handler).listen(PORT, HOST, () => console.log(`VideoGuard Agent ouvindo em http://${HOST}:${PORT}`));
 process.on("SIGINT", () => { for (const job of jobs.values()) job.process.kill("SIGTERM"); process.exit(0); });

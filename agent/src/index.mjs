@@ -13,6 +13,7 @@ const DATA_DIR = path.resolve(process.env.AGENT_DATA_DIR || "./data");
 const CAMERA_FILE = path.join(DATA_DIR, "cameras.json");
 const HLS_DIR = path.join(DATA_DIR, "hls");
 const PROBE_TIMEOUT = Number(process.env.FFPROBE_TIMEOUT_MS || 12000);
+const STREAM_STALE_TIMEOUT = Math.max(15000, Number(process.env.AGENT_STREAM_STALE_MS) || 30000);
 const VIDEO_MODE = ["auto", "copy", "transcode"].includes(process.env.AGENT_VIDEO_MODE || "auto") ? (process.env.AGENT_VIDEO_MODE || "auto") : "auto";
 const VIDEO_ENCODER = ["auto", "amf", "software"].includes(process.env.AGENT_VIDEO_ENCODER || "auto") ? (process.env.AGENT_VIDEO_ENCODER || "auto") : "auto";
 const VIDEO_DECODER = ["auto", "d3d11va", "software"].includes(process.env.AGENT_VIDEO_DECODER || "auto") ? (process.env.AGENT_VIDEO_DECODER || "auto") : "auto";
@@ -155,9 +156,9 @@ async function startHls(camera, profile = "secondary") {
     const age = Date.now() - startedAt;
     let stale = false;
     if (fs.existsSync(playlist)) {
-      stale = Date.now() - fs.statSync(playlist).mtimeMs > 15000;
+      stale = Date.now() - fs.statSync(playlist).mtimeMs > STREAM_STALE_TIMEOUT;
     } else {
-      stale = age > 20000;
+      stale = age > STREAM_STALE_TIMEOUT;
     }
     if (!stale && age > 60000) restartAttempts.set(jobKey, 0);
     if (stale) {

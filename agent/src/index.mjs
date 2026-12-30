@@ -17,6 +17,7 @@ const STREAM_STALE_TIMEOUT = Math.max(15000, Number(process.env.AGENT_STREAM_STA
 const VIDEO_MODE = ["auto", "copy", "transcode"].includes(process.env.AGENT_VIDEO_MODE || "auto") ? (process.env.AGENT_VIDEO_MODE || "auto") : "auto";
 const VIDEO_ENCODER = ["auto", "amf", "software"].includes(process.env.AGENT_VIDEO_ENCODER || "auto") ? (process.env.AGENT_VIDEO_ENCODER || "auto") : "auto";
 const VIDEO_DECODER = ["auto", "d3d11va", "software"].includes(process.env.AGENT_VIDEO_DECODER || "auto") ? (process.env.AGENT_VIDEO_DECODER || "auto") : "auto";
+const STARTUP_CONCURRENCY = Math.max(1, Math.min(16, Math.floor(Number(process.env.AGENT_START_CONCURRENCY) || 8)));
 const jobs = new Map();
 const startingJobs = new Map();
 const restartTimers = new Map();
@@ -25,6 +26,8 @@ const timestampTranscodeJobs = new Set();
 const timestampWarningCounts = new Map();
 let transcoderPromise;
 let decoderPromise;
+let activeStartupTasks = 0;
+const startupWaiters = [];
 
 fs.mkdirSync(HLS_DIR, { recursive: true });
 if (!fs.existsSync(CAMERA_FILE)) fs.writeFileSync(CAMERA_FILE, "[]\n");
@@ -95,6 +98,16 @@ async function probeRtsp(url, camera = {}) { let lastError; for (const inputUrl 
 async function resolveOnvif({ url, username, password }) { const parsed = new URL(url); const onvif = new Onvif({ url, hostname: parsed.hostname, port: parsed.port ? Number(parsed.port) : 80, username, password, timeout: PROBE_TIMEOUT, preserveAddress: true }); await onvif.connect(); const info = await onvif.device.getDeviceInformation(); const media = await onvif.media.getStreamUri({ protocol: "RTSP" }); await onvif.close(); const streamUrl = media?.uri || media?.Uri; if (!streamUrl) throw new Error("A câmera ONVIF não retornou uma URL RTSP"); return { device: info, streamUrl }; }
 async function testCamera(input) { if (!input.url) throw new Error("Informe a URL RTSP ou o endpoint ONVIF"); if (input.protocol === "ONVIF") { const resolved = await resolveOnvif(input); return { protocol: "ONVIF", device: resolved.device, stream: await probeRtsp(resolved.streamUrl, input) }; } return { protocol: "RTSP", stream: await probeRtsp(input.url, input) }; }
 function cameraById(id) { return readCameras().find(camera => camera.id === id); }
+async function withStartupSlot(task) {
+  if (activeStartupTasks >= STARTUP_CONCURRENCY) await new Promise(resolve => startupWaiters.push(resolve));
+  activeStartupTasks++;
+  try { return await task(); }
+  finally {
+    activeStartupTasks--;
+    const next = startupWaiters.shift();
+    if (next) next();
+  }
+}
 async function chooseVideoMode(camera, profile) {
   if (VIDEO_MODE === "copy" || VIDEO_MODE === "transcode") return VIDEO_MODE;
   if (timestampTranscodeJobs.has(`${camera.id}:${profile}`)) return "transcode";
@@ -115,7 +128,7 @@ async function startHls(camera, profile = "secondary") {
   if (startingJobs.has(jobKey)) return startingJobs.get(jobKey);
   const pending = restartTimers.get(jobKey);
   if (pending) { clearTimeout(pending); restartTimers.delete(jobKey); }
-  const starting = (async () => {
+  const starting = withStartupSlot(async () => {
     const mode = await chooseVideoMode(camera, profile);
     const encoder = mode === "copy" ? null : await getTranscoder();
     const decoder = mode === "copy" ? null : await getVideoDecoder();
@@ -181,7 +194,7 @@ async function startHls(camera, profile = "secondary") {
   }, 10000);
   jobs.set(jobKey, job);
   return job;
-  })();
+  });
   startingJobs.set(jobKey, starting);
   try { return await starting; } finally { startingJobs.delete(jobKey); }
 }
